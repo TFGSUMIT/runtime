@@ -1911,11 +1911,11 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
 
             data.v.mapping = MAPPING_NO_INFO;
             data.v.fVarArgs = (byte)(rts.IsVarArg(md) ? 1 : 0);
-            data.v.fNoMetadata = (byte)((rts.IsNoMetadataMethod(md, out _) || rts.IsDiagnosticsHidden(md)) ? 1 : 0);
+            data.v.fNoMetadata = (byte)((rts.IsNoMetadataMethod(md, out _) || rts.IsILStub(md) || rts.IsAsyncThunkMethod(md) || rts.IsWrapperStub(md)) ? 1 : 0);
             data.v.taAmbientESP = 0;
 
             data.v.exactGenericArgsToken = 0;
-            if (rts.IsSharedByGenericInstantiations(md))
+            if (rts.GetGenericContextLoc(md) != GenericContextLoc.None)
             {
                 data.v.dwExactGenericArgsTokenIndex = rts.AcquiresInstMethodTableFromThis(md) ? 0u : TYPECTXT_ILNUM;
             }
@@ -1943,11 +1943,20 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
             data.v.jitFuncData.fIsFilterFrame = frameInfo.IsFilterFunclet ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
             data.v.jitFuncData.parentNativeOffset = 0;
             data.v.jitFuncData.fpParentOrSelf = frameInfo.ParentOrSelfFramePointer.Value;
-            data.v.jitFuncData.isInstantiatedGeneric = rts.HasClassOrMethodInstantiation(md) ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
+            data.v.jitFuncData.isInstantiatedGeneric = HasClassOrMethodInstantiation(rts, md) ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
             data.v.jitFuncData.justAfterILThrow = (frameInfo.IsInterrupted && !frameInfo.HasFaulted && nativeOffset != 0) ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
         }
 
         *pDest = data;
+    }
+
+    private static bool HasClassOrMethodInstantiation(IRuntimeTypeSystem rts, MethodDescHandle md)
+    {
+        TargetPointer mtAddr = rts.GetMethodTable(md);
+        TypeHandle mt = rts.GetTypeHandle(mtAddr);
+        bool hasClassInstantiation = !rts.GetInstantiation(mt).IsEmpty;
+        bool hasMethodInstantiation = rts.IsGenericMethodDefinition(md) || !rts.GetGenericMethodInstantiation(md).IsEmpty;
+        return hasClassInstantiation || hasMethodInstantiation;
     }
 
     // Filter used by GetCountOfInternalFrames and EnumerateInternalFrames to decide

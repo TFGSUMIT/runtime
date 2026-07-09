@@ -143,9 +143,7 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
     {
         None = 0,
         AsyncCall = 0x1,
-        IsAsyncVariant = 4,
         Thunk = 16,
-        ReturnDroppingThunk = 32,
     }
 
     [Flags]
@@ -2176,62 +2174,10 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         return header.CallingConvention == SignatureCallingConvention.VarArgs;
     }
 
-    public bool IsDiagnosticsHidden(MethodDescHandle methodDescHandle)
-    {
-        if (IsILStub(methodDescHandle))
-            return true;
-
-        MethodDesc methodDesc = _methodDescs[methodDescHandle.Address];
-        if (IsAsyncThunkMethod(methodDescHandle))
-        {
-            if (IsReturnDroppingThunk(methodDesc))
-                return true;
-            if (!SupportsAsyncVersionCodegen(methodDesc))
-                return true;
-        }
-
-        return IsWrapperStub(methodDescHandle);
-    }
-
-    public bool HasClassOrMethodInstantiation(MethodDescHandle methodDescHandle)
-    {
-        MethodDesc methodDesc = _methodDescs[methodDescHandle.Address];
-        return GetOrCreateMethodTable(methodDesc).Flags.HasInstantiation || HasMethodInstantiation(methodDesc);
-    }
-
-    public bool IsSharedByGenericInstantiations(MethodDescHandle methodDescHandle)
-    {
-        MethodDesc methodDesc = _methodDescs[methodDescHandle.Address];
-        return IsSharedByGenericInstantiations(methodDesc);
-    }
-
     public bool AcquiresInstMethodTableFromThis(MethodDescHandle methodDescHandle)
     {
         return GetGenericContextLoc(methodDescHandle) == GenericContextLoc.ThisPtr;
     }
-
-    private bool TryGetAsyncMethodFlags(MethodDesc methodDesc, out AsyncMethodFlags flags)
-    {
-        flags = AsyncMethodFlags.None;
-        if (!methodDesc.HasAsyncMethodData)
-            return false;
-
-        Data.AsyncMethodData asyncData = _target.ProcessedData.GetOrAdd<Data.AsyncMethodData>(methodDesc.GetAddressOfAsyncMethodData());
-        flags = (AsyncMethodFlags)asyncData.Flags;
-        return true;
-    }
-
-    private bool IsAsyncThunkMethod(MethodDesc methodDesc)
-        => TryGetAsyncMethodFlags(methodDesc, out AsyncMethodFlags flags) && flags.HasFlag(AsyncMethodFlags.Thunk);
-
-    private bool IsAsyncVariantMethod(MethodDesc methodDesc)
-        => TryGetAsyncMethodFlags(methodDesc, out AsyncMethodFlags flags) && flags.HasFlag(AsyncMethodFlags.IsAsyncVariant);
-
-    private bool IsReturnDroppingThunk(MethodDesc methodDesc)
-        => TryGetAsyncMethodFlags(methodDesc, out AsyncMethodFlags flags) && flags.HasFlag(AsyncMethodFlags.ReturnDroppingThunk);
-
-    private bool SupportsAsyncVersionCodegen(MethodDesc methodDesc)
-        => IsAsyncThunkMethod(methodDesc) && IsAsyncVariantMethod(methodDesc) && !IsReturnDroppingThunk(methodDesc);
 
     private sealed class NonValidatedMethodTableQueries : MethodValidation.IMethodTableQueries
     {

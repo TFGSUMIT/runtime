@@ -303,18 +303,6 @@ public interface IRuntimeTypeSystem : IContract
     // Corresponds to native MethodDesc::IsVarArg().
     bool IsVarArg(MethodDescHandle methodDesc) => throw new NotImplementedException();
 
-    // Return true if the method should be hidden from diagnostics (e.g. debugger stack traces).
-    // Corresponds to native MethodDesc::IsDiagnosticsHidden().
-    bool IsDiagnosticsHidden(MethodDescHandle methodDesc) => throw new NotImplementedException();
-
-    // Return true if the method is either an instantiation of a generic method or an instance
-    // method of an instantiated type (or both). Corresponds to native MethodDesc::HasClassOrMethodInstantiation().
-    bool HasClassOrMethodInstantiation(MethodDescHandle methodDesc) => throw new NotImplementedException();
-
-    // Return true if the method shares code across generic instantiations.
-    // Corresponds to native MethodDesc::IsSharedByGenericInstantiations().
-    bool IsSharedByGenericInstantiations(MethodDescHandle methodDesc) => throw new NotImplementedException();
-
     // Return true if the generic instantiation context is acquired from the "this" pointer.
     // Corresponds to native MethodDesc::AcquiresInstMethodTableFromThis().
     bool AcquiresInstMethodTableFromThis(MethodDescHandle methodDesc) => throw new NotImplementedException();
