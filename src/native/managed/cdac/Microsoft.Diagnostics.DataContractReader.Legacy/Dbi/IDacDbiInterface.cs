@@ -250,6 +250,19 @@ public struct Debugger_STRData
     [FieldOffset(32)] public DebuggerIPCE_STRData_StubFrame stubFrame;
 }
 
+// Mirrors the native FrameType enum in src/coreclr/debug/inc/dacdbiinterface.h.
+public enum FrameType
+{
+    kInvalid = 0,
+    kManagedStackFrame = 1,
+    kExplicitFrame = 2,
+    kNativeStackFrame = 3,
+    kNativeRuntimeUnwindableStackFrame = 4,
+    kManagedExceptionHandlingCodeFrame = 5,
+    kRuntimeEntryPointFrame = 6,
+    kAtEndOfStack = 7,
+}
+
 #pragma warning restore CS0649
 
 public enum CorDebugInternalFrameType

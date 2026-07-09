@@ -1532,22 +1532,8 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
 
             if (handleData.IsValid)
             {
-                IStackWalk sw = _target.Contracts.StackWalk;
-                StackwalkFlag flags = (handleData.Current.State == StackWalkState.NativeMarker)
-                    ? StackwalkFlag.X86ESPIgnoresCalleePoppedArgs
-                    : StackwalkFlag.Default;
-                byte[] context = sw.GetRawContext(handleData.Current, flags);
-
                 // See https://github.com/dotnet/runtime/blob/ad50b412069ee7f274c585d191df797ac5548525/src/coreclr/debug/daccess/dacdbiimplstackwalk.cpp#L184
-                RuntimeInfoArchitecture arch = _target.Contracts.RuntimeInfo.GetTargetArchitecture();
-                if (arch is RuntimeInfoArchitecture.X86 or RuntimeInfoArchitecture.X64)
-                {
-                    IPlatformAgnosticContext stripped = IPlatformAgnosticContext.GetContextForPlatform(_target);
-                    stripped.FillFromBuffer(context);
-                    stripped.RawContextFlags &= ~0x40u;
-                    context = stripped.GetBytes();
-                }
-
+                byte[] context = GetCurrentContextBytes(handleData.Current!);
                 context.AsSpan().CopyTo(new Span<byte>(pContext, context.Length));
             }
             else
@@ -1700,15 +1686,268 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
         return hr;
     }
 
+    private const int MAPPING_NO_INFO = 0x4;
+    private const uint TYPECTXT_ILNUM = 0xFFFFFFFD;
+    private const uint MAX_ILNUM = 0xFFFFFFFA;
+
     public int GetStackWalkCurrentFrameInfo(nuint pSFIHandle, nint pFrameData, int* pRetVal)
     {
         if (pSFIHandle == 0)
             return HResults.E_INVALIDARG;
 
-        nuint legacyHandle = TryGetLegacyHandle(pSFIHandle);
-        return _legacy is not null && LegacyFallbackHelper.CanFallback() && legacyHandle != 0
-            ? _legacy.GetStackWalkCurrentFrameInfo(legacyHandle, pFrameData, pRetVal)
-            : HResults.E_NOTIMPL;
+        int hr = HResults.S_OK;
+        nuint legacyHandle = 0;
+        FrameType ftResult = FrameType.kInvalid;
+        StackWalkFrameInfo frameInfo = default;
+        bool haveFrameInfo = false;
+        try
+        {
+            GCHandle gcHandle = GCHandle.FromIntPtr((nint)pSFIHandle);
+            if (gcHandle.Target is not StackWalkHandleData handleData)
+                throw new ArgumentException("Invalid stack walk handle", nameof(pSFIHandle));
+            legacyHandle = handleData.LegacyHandle;
+
+            if (!handleData.IsValid)
+            {
+                ftResult = FrameType.kAtEndOfStack;
+            }
+            else
+            {
+                IStackDataFrameHandle handle = handleData.Current!;
+                bool fInitFrameData = false;
+                switch (handle.State)
+                {
+                    case StackWalkState.Frameless:
+                        ftResult = ClassifyManagedFrame(handle, out fInitFrameData);
+                        break;
+                    case StackWalkState.InitialNativeContext:
+                    case StackWalkState.NativeMarker:
+                        TargetCodePointer controlPC = _target.Contracts.StackWalk.GetInstructionPointer(handle);
+                        if (_target.Contracts.Debugger.GetHijackKind(controlPC) != HijackKind.None)
+                        {
+                            ftResult = FrameType.kNativeRuntimeUnwindableStackFrame;
+                            fInitFrameData = true;
+                        }
+                        else
+                        {
+                            ftResult = FrameType.kNativeStackFrame;
+                        }
+                        break;
+                    default:
+                        ftResult = FrameType.kInvalid;
+                        break;
+                }
+
+                if (fInitFrameData && pFrameData != 0)
+                {
+                    frameInfo = _target.Contracts.StackWalk.GetCurrentFrameInfo(handle);
+                    haveFrameInfo = true;
+                    InitFrameData(handle, ftResult, frameInfo, pFrameData);
+                }
+            }
+
+            if (pRetVal != null)
+                *pRetVal = (int)ftResult;
+        }
+        catch (System.Exception ex)
+        {
+            hr = ex.HResult;
+        }
+#if DEBUG
+        if (_legacy is not null && legacyHandle != 0)
+        {
+            uint contextSize = IPlatformAgnosticContext.GetContextForPlatform(_target).Size;
+            byte* pLegacyCtx = (byte*)NativeMemory.AlignedAlloc(contextSize, 16);
+            try
+            {
+                new Span<byte>(pLegacyCtx, (int)contextSize).Clear();
+                Debugger_STRData legacyData = default;
+                legacyData.ctx = (ulong)pLegacyCtx;
+                int legacyRetVal = 0;
+                int hrLocal = _legacy.GetStackWalkCurrentFrameInfo(legacyHandle, (nint)(&legacyData), &legacyRetVal);
+                Debug.ValidateHResult(hr, hrLocal);
+                if (hr == HResults.S_OK)
+                {
+                    Debug.Assert((int)ftResult == legacyRetVal, $"FrameType mismatch - cDAC: {ftResult}, DAC: {(FrameType)legacyRetVal}");
+                    if (haveFrameInfo && pFrameData != 0)
+                    {
+                        Debugger_STRData* pcdac = (Debugger_STRData*)pFrameData;
+                        Debug.Assert(pcdac->fp == legacyData.fp, $"fp mismatch - cDAC: 0x{pcdac->fp:x}, DAC: 0x{legacyData.fp:x}");
+                        Debug.Assert(pcdac->vmCurrentAppDomainToken == legacyData.vmCurrentAppDomainToken, $"appDomain mismatch - cDAC: 0x{pcdac->vmCurrentAppDomainToken:x}, DAC: 0x{legacyData.vmCurrentAppDomainToken:x}");
+                        Debug.Assert(pcdac->eType == legacyData.eType, $"eType mismatch - cDAC: {pcdac->eType}, DAC: {legacyData.eType}");
+
+                        if (pcdac->ctx != 0)
+                        {
+                            ReadOnlySpan<byte> cctx = new((byte*)pcdac->ctx, (int)contextSize);
+                            ReadOnlySpan<byte> lctx = new(pLegacyCtx, (int)contextSize);
+                            if (!cctx.SequenceEqual(lctx))
+                                Debug.Fail(DescribeContextDiff(cctx, lctx));
+                        }
+
+                        if (ftResult == FrameType.kManagedStackFrame)
+                        {
+                            DebuggerIPCE_STRData_MethodFrame cv = pcdac->v;
+                            DebuggerIPCE_STRData_MethodFrame lv = legacyData.v;
+                            Debug.Assert(cv.mapping == lv.mapping, $"mapping mismatch - cDAC: {cv.mapping}, DAC: {lv.mapping}");
+                            Debug.Assert(cv.fVarArgs == lv.fVarArgs, $"fVarArgs mismatch - cDAC: {cv.fVarArgs}, DAC: {lv.fVarArgs}");
+                            Debug.Assert(cv.fNoMetadata == lv.fNoMetadata, $"fNoMetadata mismatch - cDAC: {cv.fNoMetadata}, DAC: {lv.fNoMetadata}");
+                            Debug.Assert(cv.taAmbientESP == lv.taAmbientESP, $"taAmbientESP mismatch - cDAC: 0x{cv.taAmbientESP:x}, DAC: 0x{lv.taAmbientESP:x}");
+                            Debug.Assert(cv.dwExactGenericArgsTokenIndex == lv.dwExactGenericArgsTokenIndex, $"dwExactGenericArgsTokenIndex mismatch - cDAC: 0x{cv.dwExactGenericArgsTokenIndex:x}, DAC: 0x{lv.dwExactGenericArgsTokenIndex:x}");
+                            Debug.Assert(cv.funcData.funcMetadataToken == lv.funcData.funcMetadataToken, $"funcMetadataToken mismatch - cDAC: 0x{cv.funcData.funcMetadataToken:x}, DAC: 0x{lv.funcData.funcMetadataToken:x}");
+                            Debug.Assert(cv.funcData.vmAssembly == lv.funcData.vmAssembly, $"vmAssembly mismatch - cDAC: 0x{cv.funcData.vmAssembly:x}, DAC: 0x{lv.funcData.vmAssembly:x}");
+                            Debug.Assert(cv.jitFuncData.nativeStartAddressPtr == lv.jitFuncData.nativeStartAddressPtr, $"nativeStartAddressPtr mismatch - cDAC: 0x{cv.jitFuncData.nativeStartAddressPtr:x}, DAC: 0x{lv.jitFuncData.nativeStartAddressPtr:x}");
+                            Debug.Assert(cv.jitFuncData.nativeOffset == lv.jitFuncData.nativeOffset, $"nativeOffset mismatch - cDAC: 0x{cv.jitFuncData.nativeOffset:x}, DAC: 0x{lv.jitFuncData.nativeOffset:x}");
+                            Debug.Assert(cv.jitFuncData.vmNativeCodeMethodDescToken == lv.jitFuncData.vmNativeCodeMethodDescToken, $"vmNativeCodeMethodDescToken mismatch - cDAC: 0x{cv.jitFuncData.vmNativeCodeMethodDescToken:x}, DAC: 0x{lv.jitFuncData.vmNativeCodeMethodDescToken:x}");
+                            Debug.Assert(cv.jitFuncData.fIsFilterFrame == lv.jitFuncData.fIsFilterFrame, $"fIsFilterFrame mismatch - cDAC: {cv.jitFuncData.fIsFilterFrame}, DAC: {lv.jitFuncData.fIsFilterFrame}");
+                            Debug.Assert(cv.jitFuncData.isInstantiatedGeneric == lv.jitFuncData.isInstantiatedGeneric, $"isInstantiatedGeneric mismatch - cDAC: {cv.jitFuncData.isInstantiatedGeneric}, DAC: {lv.jitFuncData.isInstantiatedGeneric}");
+                            if (!frameInfo.IsFunclet)
+                                Debug.Assert(cv.jitFuncData.fpParentOrSelf == lv.jitFuncData.fpParentOrSelf, $"fpParentOrSelf mismatch - cDAC: 0x{cv.jitFuncData.fpParentOrSelf:x}, DAC: 0x{lv.jitFuncData.fpParentOrSelf:x}");
+                            if (frameInfo.IsInterrupted)
+                                Debug.Assert(cv.jitFuncData.justAfterILThrow == lv.jitFuncData.justAfterILThrow, $"justAfterILThrow mismatch - cDAC: {cv.jitFuncData.justAfterILThrow}, DAC: {lv.jitFuncData.justAfterILThrow}");
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                NativeMemory.AlignedFree(pLegacyCtx);
+            }
+        }
+#endif
+        return hr;
+    }
+
+    private FrameType ClassifyManagedFrame(IStackDataFrameHandle handle, out bool fInitFrameData)
+    {
+        fInitFrameData = false;
+        IRuntimeTypeSystem rts = _target.Contracts.RuntimeTypeSystem;
+        TargetPointer mdPtr = _target.Contracts.StackWalk.GetMethodDescPtr(handle);
+        if (mdPtr == TargetPointer.Null)
+            throw new InvalidOperationException("Frameless method has no MethodDesc");
+
+        MethodDescHandle md = rts.GetMethodDescHandle(mdPtr);
+        TargetPointer mtPtr = rts.GetMethodTable(md);
+
+        if ((TryReadWellKnownGlobalValue(Constants.Globals.EHMethodTable, out TargetPointer ehMt) && mtPtr == ehMt)
+            || (TryReadWellKnownGlobalValue(Constants.Globals.ExceptionServicesInternalCallsMethodTable, out TargetPointer esMt) && mtPtr == esMt)
+            || (TryReadWellKnownGlobalValue(Constants.Globals.StackFrameIteratorMethodTable, out TargetPointer sfiMt) && mtPtr == sfiMt))
+        {
+            return FrameType.kManagedExceptionHandlingCodeFrame;
+        }
+
+        if (TryReadWellKnownGlobalValue(Constants.Globals.EnvironmentCallEntryPointMethodDesc, out TargetPointer envMd) && mdPtr == envMd)
+        {
+            return FrameType.kRuntimeEntryPointFrame;
+        }
+
+        fInitFrameData = true;
+        return FrameType.kManagedStackFrame;
+    }
+
+    private bool TryReadWellKnownGlobalValue(string globalName, out TargetPointer value)
+    {
+        if (_target.TryReadGlobalPointer(globalName, out TargetPointer? indirect))
+        {
+            value = _target.ReadPointer(indirect.Value);
+            return true;
+        }
+        value = TargetPointer.Null;
+        return false;
+    }
+
+    private byte[] GetCurrentContextBytes(IStackDataFrameHandle handle)
+    {
+        IStackWalk sw = _target.Contracts.StackWalk;
+        StackwalkFlag flags = (handle.State == StackWalkState.NativeMarker)
+            ? StackwalkFlag.X86ESPIgnoresCalleePoppedArgs
+            : StackwalkFlag.Default;
+        byte[] context = sw.GetRawContext(handle, flags);
+
+        RuntimeInfoArchitecture arch = _target.Contracts.RuntimeInfo.GetTargetArchitecture();
+        if (arch is RuntimeInfoArchitecture.X86 or RuntimeInfoArchitecture.X64)
+        {
+            IPlatformAgnosticContext stripped = IPlatformAgnosticContext.GetContextForPlatform(_target);
+            stripped.FillFromBuffer(context);
+            stripped.RawContextFlags &= ~0x40u;
+            context = stripped.GetBytes();
+        }
+        return context;
+    }
+
+    private void WriteContext(IStackDataFrameHandle handle, ulong ctxPtr)
+    {
+        if (ctxPtr == 0)
+            return;
+        byte[] context = GetCurrentContextBytes(handle);
+        context.AsSpan().CopyTo(new Span<byte>((byte*)ctxPtr, context.Length));
+    }
+
+    private void InitFrameData(IStackDataFrameHandle handle, FrameType ft, StackWalkFrameInfo frameInfo, nint pFrameData)
+    {
+        IRuntimeTypeSystem rts = _target.Contracts.RuntimeTypeSystem;
+        IExecutionManager eman = _target.Contracts.ExecutionManager;
+        TargetPointer currentAppDomain = _target.Contracts.Loader.GetAppDomain();
+
+        Debugger_STRData* pDest = (Debugger_STRData*)pFrameData;
+        ulong incomingCtx = pDest->ctx;
+
+        Debugger_STRData data = default;
+        data.ctx = incomingCtx;
+        data.fp = frameInfo.FramePointer.Value;
+        data.vmCurrentAppDomainToken = currentAppDomain.Value;
+
+        if (ft == FrameType.kNativeRuntimeUnwindableStackFrame)
+        {
+            data.eType = Debugger_STRData.EType.cRuntimeNativeFrame;
+            WriteContext(handle, incomingCtx);
+        }
+        else
+        {
+            data.eType = Debugger_STRData.EType.cMethodFrame;
+            WriteContext(handle, incomingCtx);
+
+            TargetPointer mdPtr = _target.Contracts.StackWalk.GetMethodDescPtr(handle);
+            MethodDescHandle md = rts.GetMethodDescHandle(mdPtr);
+
+            data.v.mapping = MAPPING_NO_INFO;
+            data.v.fVarArgs = (byte)(rts.IsVarArg(md) ? 1 : 0);
+            data.v.fNoMetadata = (byte)((rts.IsNoMetadataMethod(md, out _) || rts.IsDiagnosticsHidden(md)) ? 1 : 0);
+            data.v.taAmbientESP = 0;
+
+            data.v.exactGenericArgsToken = 0;
+            if (rts.IsSharedByGenericInstantiations(md))
+            {
+                data.v.dwExactGenericArgsTokenIndex = rts.AcquiresInstMethodTableFromThis(md) ? 0u : TYPECTXT_ILNUM;
+            }
+            else
+            {
+                data.v.dwExactGenericArgsTokenIndex = MAX_ILNUM;
+            }
+
+            ResolveStubFrameAssemblyAndToken(mdPtr, out TargetPointer vmAssembly, out uint funcMetadataToken);
+            data.v.funcData.funcMetadataToken = funcMetadataToken;
+            data.v.funcData.vmAssembly = vmAssembly.Value;
+
+            TargetCodePointer controlPC = _target.Contracts.StackWalk.GetInstructionPointer(handle);
+            ulong nativeOffset = 0;
+            if (eman.GetCodeBlockHandle(controlPC) is CodeBlockHandle cbh)
+            {
+                data.v.jitFuncData.nativeStartAddressPtr = eman.GetStartAddress(cbh).Value;
+                nativeOffset = eman.GetRelativeOffset(cbh).Value;
+            }
+            data.v.jitFuncData.nativeHotSize = 0;
+            data.v.jitFuncData.nativeStartAddressColdPtr = 0;
+            data.v.jitFuncData.nativeColdSize = 0;
+            data.v.jitFuncData.nativeOffset = nativeOffset;
+            data.v.jitFuncData.vmNativeCodeMethodDescToken = mdPtr.Value;
+            data.v.jitFuncData.fIsFilterFrame = frameInfo.IsFilterFunclet ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
+            data.v.jitFuncData.parentNativeOffset = 0;
+            data.v.jitFuncData.fpParentOrSelf = frameInfo.ParentOrSelfFramePointer.Value;
+            data.v.jitFuncData.isInstantiatedGeneric = rts.HasClassOrMethodInstantiation(md) ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
+            data.v.jitFuncData.justAfterILThrow = (frameInfo.IsInterrupted && !frameInfo.HasFaulted && nativeOffset != 0) ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
+        }
+
+        *pDest = data;
     }
 
     // Filter used by GetCountOfInternalFrames and EnumerateInternalFrames to decide

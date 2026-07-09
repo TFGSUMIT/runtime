@@ -36,7 +36,9 @@ internal partial class StackWalk_1 : IStackWalk
         ThreadData ThreadData,
         bool IsResumableFrame = false,
         bool IsActiveFrame = false,
-        uint LastFramelessStackParameterSize = 0) : IStackDataFrameHandle
+        uint LastFramelessStackParameterSize = 0,
+        bool IsInterrupted = false,
+        bool HasFaulted = false) : IStackDataFrameHandle
     { }
 
     private class StackWalkData(IPlatformAgnosticContext context, StackWalkState state, FrameIterator frameIter, ThreadData threadData)
@@ -58,6 +60,8 @@ internal partial class StackWalk_1 : IStackWalk
         // and EnumGcRefs should use ExecutionAborted to skip live slot reporting at
         // non-interruptible offsets.
         public bool IsInterrupted { get; set; }
+
+        public bool HasFaulted { get; set; }
 
         // The frame type of the last Frame processed by Next().
         // Used by UpdateState to detect exception frames (FRAME_ATTR_EXCEPTION) and
@@ -115,7 +119,7 @@ internal partial class StackWalk_1 : IStackWalk
         {
             bool isResumable = IsCurrentFrameResumable();
             bool isActiveFrame = IsFirst && State == StackWalkState.Frameless;
-            return new(Context.Clone(), State, FrameIter.CurrentFrameAddress, ThreadData, isResumable, isActiveFrame, LastFramelessStackParameterSize);
+            return new(Context.Clone(), State, FrameIter.CurrentFrameAddress, ThreadData, isResumable, isActiveFrame, LastFramelessStackParameterSize, IsInterrupted, HasFaulted);
         }
     }
 
@@ -136,7 +140,7 @@ internal partial class StackWalk_1 : IStackWalk
         return RunStackWalk(context, state, frameIterator, threadData);
     }
 
-    private void SetupContext(IPlatformAgnosticContext context, FrameIterator frameIterator, StackWalkState state, ref bool isFirst, out bool matchedIsInterrupted)
+    private void SetupContext(IPlatformAgnosticContext context, FrameIterator frameIterator, StackWalkState state, ref bool isFirst, out bool matchedIsInterrupted, out bool matchedHasFaulted)
     {
         TargetPointer curSP = context.StackPointer;
         TargetCodePointer curPc = context.InstructionPointer;
@@ -180,6 +184,7 @@ internal partial class StackWalk_1 : IStackWalk
         }
 
         matchedIsInterrupted = false;
+        matchedHasFaulted = false;
         if (matched)
         {
             isFirst = matchedType is FrameType.ResumableFrame
@@ -187,6 +192,7 @@ internal partial class StackWalk_1 : IStackWalk
                           || (matchedType is FrameType.HijackFrame && !isX86);
             matchedIsInterrupted = matchedType is FrameType.FaultingExceptionFrame
                                                 or FrameType.SoftwareExceptionFrame;
+            matchedHasFaulted = matchedType is FrameType.FaultingExceptionFrame;
         }
     }
 
@@ -196,8 +202,8 @@ internal partial class StackWalk_1 : IStackWalk
         context.FillFromBuffer(contextBuffer);
         FrameIterator frameIterator = new(_target, threadData);
         StackWalkState state = IsManaged(context.InstructionPointer, out _) ? StackWalkState.Frameless : StackWalkState.InitialNativeContext;
-        SetupContext(context, frameIterator, state, ref isFirst, out bool matchedIsInterrupted);
-        return RunStackWalk(context, state, frameIterator, threadData, isFirst, matchedIsInterrupted);
+        SetupContext(context, frameIterator, state, ref isFirst, out bool matchedIsInterrupted, out bool matchedHasFaulted);
+        return RunStackWalk(context, state, frameIterator, threadData, isFirst, matchedIsInterrupted, matchedHasFaulted);
     }
 
     private IEnumerable<IStackDataFrameHandle> RunStackWalk(
@@ -206,7 +212,8 @@ internal partial class StackWalk_1 : IStackWalk
         FrameIterator frameIterator,
         ThreadData threadData,
         bool isFirst = true,
-        bool isInterrupted = false)
+        bool isInterrupted = false,
+        bool hasFaulted = false)
     {
         // Skip the head InterpreterFrame when entering with a context already
         // inside an interpreter execution (e.g. a managed-debugger breakpoint
@@ -224,7 +231,8 @@ internal partial class StackWalk_1 : IStackWalk
         StackWalkData stackWalkData = new(context, state, frameIterator, threadData)
         {
             IsFirst = isFirst,
-            IsInterrupted = isInterrupted
+            IsInterrupted = isInterrupted,
+            HasFaulted = hasFaulted
         };
 
         // Mirror native Init() -> ProcessCurrentFrame() -> CheckForSkippedFrames():
@@ -821,6 +829,7 @@ internal partial class StackWalk_1 : IStackWalk
                 // Reset interrupted state after processing a managed frame.
                 // Native stackwalk.cpp: isInterrupted = false; hasFaulted = false;
                 handle.IsInterrupted = false;
+                handle.HasFaulted = false;
                 TargetCodePointer preUnwindIp = new(handle.Context.InstructionPointer.Value);
                 if (_target.Contracts.ExecutionManager.GetCodeBlockHandle(preUnwindIp) is CodeBlockHandle cbh)
                 {
@@ -865,9 +874,10 @@ internal partial class StackWalk_1 : IStackWalk
                         ? StackWalkState.Frameless
                         : StackWalkState.InitialNativeContext;
                     FrameIterator frameIterator = new(_target, handle.ThreadData);
-                    SetupContext(recoveredContext, frameIterator, handle.State, ref isFirst, out bool matchedIsInterrupted);
+                    SetupContext(recoveredContext, frameIterator, handle.State, ref isFirst, out bool matchedIsInterrupted, out bool matchedHasFaulted);
                     handle.IsFirst = isFirst;
                     handle.IsInterrupted = matchedIsInterrupted;
+                    handle.HasFaulted = matchedHasFaulted;
                     handle.FrameIter = frameIterator;
                     handle.Context = recoveredContext;
                     handle.LastProcessedFrameType = null;
@@ -945,6 +955,7 @@ internal partial class StackWalk_1 : IStackWalk
                                                       or FrameType.SoftwareExceptionFrame)
                     {
                         handle.IsInterrupted = true;
+                        handle.HasFaulted = handle.LastProcessedFrameType is FrameType.FaultingExceptionFrame;
                     }
                     handle.LastProcessedFrameType = null;
 
@@ -1065,6 +1076,59 @@ internal partial class StackWalk_1 : IStackWalk
     {
         StackDataFrameHandle handle = AssertCorrectHandle(stackDataFrameHandle);
         return handle.Context.InstructionPointer;
+    }
+
+    StackWalkFrameInfo IStackWalk.GetCurrentFrameInfo(IStackDataFrameHandle stackDataFrameHandle)
+    {
+        StackDataFrameHandle handle = AssertCorrectHandle(stackDataFrameHandle);
+
+        TargetPointer framePointer = ComputeFramePointer(handle);
+        bool isFunclet = IsFunclet(handle);
+        bool isFilterFunclet = IsFilterFunclet(handle);
+
+        TargetPointer parentOrSelf;
+        if (isFunclet)
+        {
+            TargetPointer parent = FindParentStackFrameForStackWalk(handle);
+            if (parent == TargetPointer.Null || parent == TargetPointer.PlatformMaxValue(_target))
+            {
+                parent = CallerStackPointer(handle);
+            }
+            parentOrSelf = parent;
+        }
+        else
+        {
+            parentOrSelf = CallerStackPointer(handle);
+        }
+
+        return new StackWalkFrameInfo(
+            framePointer,
+            isFunclet,
+            isFilterFunclet,
+            parentOrSelf,
+            handle.IsInterrupted,
+            handle.HasFaulted);
+    }
+
+    private TargetPointer CallerStackPointer(StackDataFrameHandle handle)
+    {
+        IPlatformAgnosticContext callerContext = handle.Context.Clone();
+        callerContext.Unwind(_target);
+        return callerContext.StackPointer;
+    }
+
+    private TargetPointer ComputeFramePointer(StackDataFrameHandle handle)
+    {
+        RuntimeInfoArchitecture arch = _target.Contracts.RuntimeInfo.GetTargetArchitecture();
+        return arch switch
+        {
+            RuntimeInfoArchitecture.X64 => handle.Context.StackPointer,
+            RuntimeInfoArchitecture.Arm64
+                or RuntimeInfoArchitecture.Arm
+                or RuntimeInfoArchitecture.RiscV64
+                or RuntimeInfoArchitecture.LoongArch64 => CallerStackPointer(handle),
+            _ => throw new InvalidOperationException($"GetCurrentFrameInfo is not supported on {arch}"),
+        };
     }
 
     string IStackWalk.GetFrameName(TargetPointer frameIdentifier)
