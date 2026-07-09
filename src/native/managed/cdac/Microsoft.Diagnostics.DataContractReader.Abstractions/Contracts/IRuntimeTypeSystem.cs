@@ -302,10 +302,6 @@ public interface IRuntimeTypeSystem : IContract
     // Return true if the method uses the vararg calling convention (IMAGE_CEE_CS_CALLCONV_VARARG).
     // Corresponds to native MethodDesc::IsVarArg().
     bool IsVarArg(MethodDescHandle methodDesc) => throw new NotImplementedException();
-
-    // Return true if the generic instantiation context is acquired from the "this" pointer.
-    // Corresponds to native MethodDesc::AcquiresInstMethodTableFromThis().
-    bool AcquiresInstMethodTableFromThis(MethodDescHandle methodDesc) => throw new NotImplementedException();
     #endregion MethodDesc inspection APIs
     #region FieldDesc inspection APIs
     TargetPointer GetMTOfEnclosingClass(TargetPointer fieldDescPointer) => throw new NotImplementedException();

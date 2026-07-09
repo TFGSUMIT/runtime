@@ -93,6 +93,19 @@ byte[] GetContext(ThreadData threadData, ThreadContextSource contextSource, uint
 
 // Returns the saved TargetContext pointer carried by the head Frame, if applicable.
 TargetPointer GetRedirectedContextPointer(ThreadData threadData);
+
+// Returns funclet / interrupt state and the frame pointer for the current stack dataframe.
+StackWalkFrameInfo GetCurrentFrameInfo(IStackDataFrameHandle stackDataFrameHandle);
+```
+
+```csharp
+public record struct StackWalkFrameInfo(
+    TargetPointer FramePointer,
+    bool IsFunclet,
+    bool IsFilterFunclet,
+    TargetPointer ParentOrSelfFramePointer,
+    bool IsInterrupted,
+    bool HasFaulted);
 ```
 
 ## Version 1
@@ -624,6 +637,14 @@ The implementation uses the same stack walk algorithm as `CreateStackWalk`, but 
 If no Frame in the chain produces a usable context (thread is not running managed code), a zeroed context of the target architecture's size is returned.
 
 `GetRedirectedContextPointer` returns the saved `TargetContext` pointer carried by the head Frame when that Frame is a `RedirectedThreadFrame` (a `ResumableFrame`). Otherwise it returns `TargetPointer.Null`.
+
+`GetCurrentFrameInfo` returns a `StackWalkFrameInfo` describing the current stack dataframe. It is the data a debugger needs to shape a managed stack frame (funclet handling and interrupt/fault state):
+
+* `FramePointer` is the frame pointer for the current frame. On x64 it is the current context's stack pointer; on ARM, ARM64, RISCV64 and LoongArch64 it is the caller's stack pointer (the stack pointer after unwinding the current context one iteration). Other architectures are unsupported.
+* `IsFunclet` / `IsFilterFunclet` report whether the current frame is a funclet, and whether it is a filter funclet.
+* `ParentOrSelfFramePointer` is the caller's stack pointer for a non-funclet frame. For a funclet it is the frame pointer of the parent (the frame the funclet belongs to), resolved via `FindParentStackFrameForStackWalk`; if the parent cannot be resolved it falls back to the caller's stack pointer.
+* `IsInterrupted` is true when the current managed frame was interrupted by an exception frame (`FaultingExceptionFrame`/`SoftwareExceptionFrame`).
+* `HasFaulted` is true when the interrupting frame was a `FaultingExceptionFrame` (a hardware fault such as an access violation), which distinguishes a synchronous throw from a fault when reporting the frame.
 
 #### CreateStackWalk with a caller-provided CONTEXT
 

@@ -2174,11 +2174,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         return header.CallingConvention == SignatureCallingConvention.VarArgs;
     }
 
-    public bool AcquiresInstMethodTableFromThis(MethodDescHandle methodDescHandle)
-    {
-        return GetGenericContextLoc(methodDescHandle) == GenericContextLoc.ThisPtr;
-    }
-
     private sealed class NonValidatedMethodTableQueries : MethodValidation.IMethodTableQueries
     {
         private readonly RuntimeTypeSystem_1 _rts;

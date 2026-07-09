@@ -1917,7 +1917,7 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
             data.v.exactGenericArgsToken = 0;
             if (rts.GetGenericContextLoc(md) != GenericContextLoc.None)
             {
-                data.v.dwExactGenericArgsTokenIndex = rts.AcquiresInstMethodTableFromThis(md) ? 0u : TYPECTXT_ILNUM;
+                data.v.dwExactGenericArgsTokenIndex = rts.GetGenericContextLoc(md) == GenericContextLoc.ThisPtr ? 0u : TYPECTXT_ILNUM;
             }
             else
             {
